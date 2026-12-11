@@ -40,6 +40,7 @@ type dispatcher struct {
 
 	mu       sync.Mutex
 	buf      []entry
+	metrics  map[metricID]entry
 	bufBytes int64
 	dropped  uint64
 	// droppedByLevel 记录缓冲满被丢弃的日志条数，按 level 聚合。
@@ -107,36 +108,94 @@ func (d *dispatcher) run() {
 
 // enqueue 非阻塞地写入一条日志；缓冲已满或已关闭时丢弃并计入 dropped。
 //
-// 因缓冲已满被丢弃的日志会按 level 聚合到 droppedByLevel，并在下一次
+// 普通日志追加到 buf；metric 记录按 metricID 放入 metrics，重复上报直接在
+// map 中累加，因此单次入队是 O(1)，不需要扫描暂存区。
+// 因缓冲已满被丢弃的记录会按 level 聚合到 droppedByLevel，并在下一次
 // take 时追加一条 logs_dropped 汇总日志，便于在 Loki 中观察丢失情况。
 func (d *dispatcher) enqueue(e entry) {
-	size := entrySize(e)
-
 	d.mu.Lock()
 	if d.closed {
 		d.dropped++
 		d.mu.Unlock()
 		return
 	}
-	if d.bufBytes+size > d.maxBufferBytes {
-		d.dropped++
-		if d.droppedByLevel == nil {
-			d.droppedByLevel = make(map[string]uint64)
-		}
-		d.droppedByLevel[entryLevel(e)]++
-		d.mu.Unlock()
-		// 触发一次发送，尽快清空缓冲并把丢弃统计带出去
+
+	var ready, dropped bool
+	if e.metricKind != metricNone {
+		ready, dropped = d.mergeMetric(e)
+	} else {
+		ready, dropped = d.appendLog(e)
+	}
+	d.mu.Unlock()
+
+	// 达到发送阈值或发生丢弃时都尽快触发一次发送：
+	// 前者正常发送，后者把丢弃汇总尽快带出去。
+	if ready || dropped {
 		d.signal()
-		return
+	}
+}
+
+// appendLog 在持有 d.mu 时把普通日志追加到暂存区。
+func (d *dispatcher) appendLog(e entry) (ready, dropped bool) {
+	size := entrySize(e)
+	if d.bufBytes+size > d.maxBufferBytes {
+		d.recordDrop(e)
+		return false, true
 	}
 	d.buf = append(d.buf, e)
 	d.bufBytes += size
-	ready := len(d.buf) >= d.batchSize || d.bufBytes >= d.maxBatchBytes
-	d.mu.Unlock()
+	return d.ready(), false
+}
 
-	if ready {
-		d.signal()
+// mergeMetric 在持有 d.mu 时按 metricID 合并 metric 记录。
+//
+// 已存在同类记录则累加 metricSum 与 metricCount 并刷新时间戳，只保留一条；
+// 不存在则首次放入 map。正文 line 留空，等到 take 时再统一编码。
+func (d *dispatcher) mergeMetric(e entry) (ready, dropped bool) {
+	id := metricID{kind: e.metricKind, key: e.metricKey}
+
+	old, ok := d.metrics[id]
+	if !ok {
+		size := entrySize(e)
+		if d.bufBytes+size > d.maxBufferBytes {
+			d.recordDrop(e)
+			return false, true
+		}
+		if d.metrics == nil {
+			d.metrics = make(map[metricID]entry)
+		}
+		d.metrics[id] = e
+		d.bufBytes += size
+		return d.ready(), false
 	}
+
+	merged := old
+	merged.metricSum += e.metricSum
+	merged.metricCount += e.metricCount
+	merged.time = e.time
+
+	delta := entrySize(merged) - entrySize(old)
+	if d.bufBytes+delta > d.maxBufferBytes {
+		d.recordDrop(e)
+		return false, true
+	}
+	d.metrics[id] = merged
+	d.bufBytes += delta
+	return d.ready(), false
+}
+
+// recordDrop 在持有 d.mu 时记录一次缓冲满丢弃，并按 level 聚合。
+func (d *dispatcher) recordDrop(e entry) {
+	d.dropped++
+	if d.droppedByLevel == nil {
+		d.droppedByLevel = make(map[string]uint64)
+	}
+	d.droppedByLevel[entryLevel(e)]++
+}
+
+// ready 在持有 d.mu 时判断是否达到发送阈值。
+func (d *dispatcher) ready() bool {
+	return len(d.buf)+len(d.metrics) >= d.batchSize || d.bufBytes >= d.maxBatchBytes
 }
 
 // send 取出当前缓冲并推送一次；失败时按条数计入 failed 并返回错误。
@@ -192,22 +251,47 @@ func (d *dispatcher) close(ctx context.Context) error {
 	}
 }
 
-// take 取出当前缓冲并重置体积计数。
+// take 取出当前暂存区并重置计数。
 //
-// 若存在因缓冲满被丢弃的日志，会额外追加一条 logs_dropped 汇总日志，
-// 内容包含被丢弃日志的 level 与条数；该汇总日志不占用缓冲上限。
+// 普通日志直接取 buf；存在 metric 时把 map 中已合并的记录整体追加到批次，
+// 再用 clear 清空并复用底层桶，避免高频 flush 反复分配 map。
+// 若存在因缓冲满被丢弃的记录，会额外追加一条 logs_dropped 汇总日志；
+// metric 的 line 在释放锁后再统一编码，避免在锁内做 JSON 序列化。
 func (d *dispatcher) take() []entry {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
-	batch := d.buf
+	hasMetrics := len(d.metrics) > 0
+	hasDrops := len(d.droppedByLevel) > 0
+	if len(d.buf) == 0 && !hasMetrics && !hasDrops {
+		d.mu.Unlock()
+		return nil
+	}
+
+	var batch []entry
+	if hasMetrics {
+		batch = make([]entry, 0, len(d.buf)+len(d.metrics)+1)
+		batch = append(batch, d.buf...)
+		for _, e := range d.metrics {
+			batch = append(batch, e)
+		}
+		clear(d.metrics)
+	} else {
+		batch = d.buf
+	}
 	d.buf = nil
 	d.bufBytes = 0
 
-	if len(d.droppedByLevel) == 0 {
-		return batch
+	if hasDrops {
+		batch = append(batch, d.dropSummaryLocked())
 	}
-	return append(batch, d.dropSummaryLocked())
+	d.mu.Unlock()
+
+	for i := range batch {
+		if batch[i].metricKind != metricNone {
+			batch[i].line = metricLine(batch[i].metricKind, batch[i].metricKey, batch[i].metricSum, batch[i].metricCount)
+		}
+	}
+	return batch
 }
 
 // dropSummaryLocked 构造并重置一次丢弃事件汇总，调用方必须持有 d.mu。
@@ -254,7 +338,7 @@ func (d *dispatcher) signal() {
 
 // entrySize 估算一条 entry 的内存占用，用于内存上限控制。
 func entrySize(e entry) int64 {
-	size := int64(len(e.line)) + entryOverhead
+	size := int64(len(e.line)) + int64(len(e.metricKey)) + entryOverhead
 	for _, l := range e.labels {
 		size += int64(len(l.Key)) + int64(len(l.Value))
 	}

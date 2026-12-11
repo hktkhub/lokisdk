@@ -19,10 +19,19 @@ const pushPath = "/loki/api/v1/push"
 //
 // labels 是该条日志的 stream 标签集，包含 level 以及按需动态加入的其它维度；
 // line 是序列化后的日志正文；基础标签 app/service/env 在发送时统一合并。
+//
+// metricKind 非 metricNone 时表示该条记录是 metric，暂存区用 metricID 在 map
+// 中合并同类记录，metricSum 与 metricCount 保存累计值与次数；line 在发送前
+// 由 take 统一编码。
 type entry struct {
 	time   time.Time
 	labels []Label
 	line   string
+
+	metricKind  metricKind
+	metricKey   string
+	metricSum   int64
+	metricCount int64
 }
 
 // lokiPushRequest 是 Loki push 接口的请求体。
