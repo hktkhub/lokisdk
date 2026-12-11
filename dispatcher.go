@@ -40,6 +40,7 @@ type dispatcher struct {
 
 	mu       sync.Mutex
 	buf      []entry
+	metrics  map[metricID]entry
 	bufBytes int64
 	dropped  uint64
 	failed   uint64
@@ -103,23 +104,82 @@ func (d *dispatcher) run() {
 }
 
 // enqueue 非阻塞地写入一条日志；缓冲已满或已关闭时丢弃并计入 dropped。
+//
+// 普通日志追加到 buf；metric 记录按 metricID 放入 metrics，重复上报直接在
+// map 中累加，因此单次入队是 O(1)，不需要扫描暂存区。
 func (d *dispatcher) enqueue(e entry) {
-	size := entrySize(e)
-
 	d.mu.Lock()
-	if d.closed || d.bufBytes+size > d.maxBufferBytes {
+	if d.closed {
 		d.dropped++
 		d.mu.Unlock()
 		return
 	}
-	d.buf = append(d.buf, e)
-	d.bufBytes += size
-	ready := len(d.buf) >= d.batchSize || d.bufBytes >= d.maxBatchBytes
+
+	var ready bool
+	if e.metricKind != metricNone {
+		ready = d.mergeMetric(e)
+	} else {
+		ready = d.appendLog(e)
+	}
 	d.mu.Unlock()
 
 	if ready {
 		d.signal()
 	}
+}
+
+// appendLog 在持有 d.mu 时把普通日志追加到暂存区。
+func (d *dispatcher) appendLog(e entry) bool {
+	size := entrySize(e)
+	if d.bufBytes+size > d.maxBufferBytes {
+		d.dropped++
+		return false
+	}
+	d.buf = append(d.buf, e)
+	d.bufBytes += size
+	return d.ready()
+}
+
+// mergeMetric 在持有 d.mu 时按 metricID 合并 metric 记录。
+//
+// 已存在同类记录则累加 metricSum 与 metricCount 并刷新时间戳，只保留一条；
+// 不存在则首次放入 map。正文 line 留空，等到 take 时再统一编码。
+func (d *dispatcher) mergeMetric(e entry) bool {
+	id := metricID{kind: e.metricKind, key: e.metricKey}
+
+	old, ok := d.metrics[id]
+	if !ok {
+		size := entrySize(e)
+		if d.bufBytes+size > d.maxBufferBytes {
+			d.dropped++
+			return false
+		}
+		if d.metrics == nil {
+			d.metrics = make(map[metricID]entry)
+		}
+		d.metrics[id] = e
+		d.bufBytes += size
+		return d.ready()
+	}
+
+	merged := old
+	merged.metricSum += e.metricSum
+	merged.metricCount += e.metricCount
+	merged.time = e.time
+
+	delta := entrySize(merged) - entrySize(old)
+	if d.bufBytes+delta > d.maxBufferBytes {
+		d.dropped++
+		return false
+	}
+	d.metrics[id] = merged
+	d.bufBytes += delta
+	return d.ready()
+}
+
+// ready 在持有 d.mu 时判断是否达到发送阈值。
+func (d *dispatcher) ready() bool {
+	return len(d.buf)+len(d.metrics) >= d.batchSize || d.bufBytes >= d.maxBatchBytes
 }
 
 // send 取出当前缓冲并推送一次；失败时按条数计入 failed 并返回错误。
@@ -175,16 +235,40 @@ func (d *dispatcher) close(ctx context.Context) error {
 	}
 }
 
-// take 取出当前缓冲并重置体积计数。
+// take 取出当前暂存区并重置计数。
+//
+// 普通日志直接取 buf；存在 metric 时把 map 中已合并的记录整体追加到批次，
+// 再用 clear 清空并复用底层桶，避免高频 flush 反复分配 map。
+// line 在释放锁后再统一编码，避免在锁内做 JSON 序列化。
 func (d *dispatcher) take() []entry {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.buf) == 0 {
+	if len(d.buf) == 0 && len(d.metrics) == 0 {
+		d.mu.Unlock()
 		return nil
 	}
-	batch := d.buf
+	if len(d.metrics) == 0 {
+		batch := d.buf
+		d.buf = nil
+		d.bufBytes = 0
+		d.mu.Unlock()
+		return batch
+	}
+
+	batch := make([]entry, 0, len(d.buf)+len(d.metrics))
+	batch = append(batch, d.buf...)
+	for _, e := range d.metrics {
+		batch = append(batch, e)
+	}
 	d.buf = nil
+	clear(d.metrics)
 	d.bufBytes = 0
+	d.mu.Unlock()
+
+	for i := range batch {
+		if batch[i].metricKind != metricNone {
+			batch[i].line = metricLine(batch[i].metricKind, batch[i].metricKey, batch[i].metricSum, batch[i].metricCount)
+		}
+	}
 	return batch
 }
 
@@ -198,7 +282,7 @@ func (d *dispatcher) signal() {
 
 // entrySize 估算一条 entry 的内存占用，用于内存上限控制。
 func entrySize(e entry) int64 {
-	size := int64(len(e.line)) + entryOverhead
+	size := int64(len(e.line)) + int64(len(e.metricKey)) + entryOverhead
 	for _, l := range e.labels {
 		size += int64(len(l.Key)) + int64(len(l.Value))
 	}
