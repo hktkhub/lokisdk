@@ -25,9 +25,6 @@ const (
 	metricAvgInt64
 )
 
-// metricLevelValue 是 metric 记录写入 level 标签的值。
-const metricLevelValue = "metric"
-
 // MetricWithSumInt64 上报一条整型求和指标。
 //
 // key 是指标名称，value 是指标取值。在一次发送窗口内，相同 key 的所有调用会
@@ -54,7 +51,7 @@ func enqueueMetric(kind metricKind, key string, value int64) {
 	}
 	defaultSender.disp.enqueue(entry{
 		time:        time.Now(),
-		labels:      []Label{{Key: Level, Value: metricLevelValue}},
+		labels:      []Label{{Key: Level, Value: string(LevelMetric)}},
 		metricKind:  kind,
 		metricKey:   key,
 		metricSum:   value,
